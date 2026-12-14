@@ -2,7 +2,7 @@
 
 <!-- BEGIN GENERATED check-count: do not edit by hand; edit docs/checks/<ID>.md and run make generated-docs -->
 
-Quick reference for all 134 djust system checks — IDs, severities, suppression patterns, and known false positive conditions.
+Quick reference for all 135 djust system checks — IDs, severities, suppression patterns, and known false positive conditions.
 
 <!-- END GENERATED check-count -->
 
@@ -57,6 +57,7 @@ Run checks with: `python manage.py check --deploy` or `python manage.py djust_ch
 | C044 | Config | Warning | "`inclusion_tag` in a tag library marked `djust_childless` (#4302)" |
 | C045 | Config | Retired | Retired in 2.0 when the keys were refused (#4199): `event_parameter_policy`, `reauth_on_event` or `reauth_server_turn_interval` was set. Never emitted; the ID is not reused |
 | C046 | Config | Info | The state save interval is on and the channel layer reaches only one process |
+| C047 | Config | Warning | A view declares `persist="server"` state and MIDDLEWARE has no request-authentication middleware |
 | C301 | Config | Error | Invalid VDOM cache TTL |
 | C302 | Config | Error | Invalid VDOM cache size |
 | C303 | Config | Info | VDOM cache disabled |
@@ -438,6 +439,13 @@ console.log("debug info"); // noqa: Q003
 - **What it detects**: The save interval is on and `CHANNEL_LAYERS['default']` is missing or an in-memory layer. A reconnect whose stored state is behind what the page showed asks the tab's old connection to save first: directly when that connection is in the same process, through the channel layer otherwise. An in-memory layer does not reach another process, so a reconnect that lands on another worker restores the last save, up to one interval behind, and the old connection's later save is refused as superseded.
 - **Suppression**: `DJUST_CONFIG = {"suppress_checks": ["C046"]}` or `SILENCED_SYSTEM_CHECKS = ["djust.C046"]`
 - **False positives**: A site that runs one process. The number of processes cannot be read from settings, so this is information only.
+
+### C047 — Explicit persistence with no request-authentication middleware
+- **Severity**: Warning
+- **Method**: Settings inspection (`MIDDLEWARE`) and declared `state()` fields
+- **What it detects**: A LiveView declares `state(..., persist="server")` and `MIDDLEWARE` has nothing that looks like it supplies `request.user` (`django.contrib.auth.middleware.AuthenticationMiddleware` or a custom `*AuthenticationMiddleware`). Explicit persistence derives its principal from `request.user` on every request, including an anonymous one on a public (`login_required = False`) view; at runtime it is refused with `ExposureError: Explicit persistence requires request authentication middleware` (#4428).
+- **Suppression**: `DJUST_CONFIG = {"suppress_checks": ["C047"]}` or `SILENCED_SYSTEM_CHECKS = ["djust.C047"]` — use this once you've confirmed your own middleware already sets `request.user`.
+- **False positives**: A custom authentication middleware not named `*AuthenticationMiddleware` that already sets `request.user`. Detection is by name, not by proving the middleware sets `request.user`, which is why this is a Warning rather than an Error.
 
 ### C501 — Retired
 - **Retired in**: 2.0 (time-travel debugging was removed, #4184)

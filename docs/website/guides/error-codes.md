@@ -520,6 +520,16 @@ Retired in 2.0 (#4199). Nothing reports it; djust refuses the keys at startup. D
 
 **Fix**: With more than one process (several uvicorn or gunicorn workers, several hosts), use a shared channel layer such as `channels_redis.core.RedisChannelLayer`. With one process, suppress the check. To save every turn before its reply instead, set `DJUST_STATE_SAVE_INTERVAL = 0`.
 
+### C047: Explicit persistence with no request-authentication middleware
+
+**Severity**: Warning
+
+**What causes it**: A view declares `state(..., persist="server")` while `MIDDLEWARE` has no `AuthenticationMiddleware` (or equivalent). This is required even for a public view, since the anonymous-vs-signed-in principal still comes from `request.user`. Every request of that view fails.
+
+**Fix**: Add `'django.contrib.auth.middleware.AuthenticationMiddleware'` to `MIDDLEWARE` after `SessionMiddleware`, or suppress `djust.C047` if your own middleware already sets `request.user`.
+
+---
+
 ### C301: Invalid VDOM cache TTL
 
 **Severity**: Error
