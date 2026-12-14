@@ -5865,3 +5865,191 @@ class TestS011InlineScriptCsp:
             "</div>\n",
         )
         assert len(s011) == 1, "data-* attrs must not mask a real inline script: %r" % s011
+
+
+# ---------------------------------------------------------------------------
+# C047 (#4428) -- explicit persist="server" state needs middleware that
+# supplies request.user. Without AuthenticationMiddleware (or an equivalent)
+# such a view crashes every request -- including an anonymous request to a
+# public (``login_required = False``) view -- with ``ExposureError: Explicit
+# persistence requires request authentication middleware`` (see
+# ``djust/_exposure_sessions.py::_request_principal``). ``djust.C047`` now
+# flags the combination at startup (see
+# ``TestC047MissingAuthMiddlewareForExplicitPersistence`` below for full
+# positive/negative/suppression coverage); this class is the original
+# reproduction case.
+# ---------------------------------------------------------------------------
+
+
+class TestMissingAuthMiddlewareForExplicitPersistence:
+    """#4428 -- a public LiveView with an explicit ``persist="server"`` field
+    and no middleware supplying ``request.user`` is flagged by ``djust.C047``."""
+
+    def test_no_check_flags_server_persistence_without_auth_middleware(self, settings):
+        from djust import state
+        from djust.checks import check_configuration
+        from djust.live_view import LiveView
+
+        settings.MIDDLEWARE = [
+            m
+            for m in settings.MIDDLEWARE
+            if m != "django.contrib.auth.middleware.AuthenticationMiddleware"
+        ]
+        assert "django.contrib.sessions.middleware.SessionMiddleware" in settings.MIDDLEWARE
+        assert (
+            "django.contrib.auth.middleware.AuthenticationMiddleware" not in settings.MIDDLEWARE
+        )
+
+        def mount(self, request, **kwargs):
+            pass
+
+        cls = type(
+            "C4428NoAuthMiddlewareView",
+            (LiveView,),
+            {
+                "exposure_policy": "explicit",
+                "__module__": "myapp.views",
+                "template_name": "t.html",
+                "login_required": False,
+                "mount": mount,
+                "record_id": state(None, persist="server", render=False),
+            },
+        )
+
+        try:
+            errors = check_configuration(None)
+            matches = [e for e in errors if "authentication middleware" in e.msg.lower()]
+            assert matches, (
+                "expected a djust check to flag a persist=\"server\" field with no "
+                "request-authentication middleware configured, but no check fired "
+                "for C4428NoAuthMiddlewareView: %r" % errors
+            )
+        finally:
+            del cls
+            _force_gc()
+
+
+class TestC047MissingAuthMiddlewareForExplicitPersistence:
+    """C047 -- MIDDLEWARE has no request-authentication middleware, but a
+    LiveView declares ``persist="server"`` state (#4428)."""
+
+    def _errors(self, settings, middleware):
+        settings.MIDDLEWARE = middleware
+        from djust.checks import check_configuration
+
+        errors = check_configuration(None)
+        return [e for e in errors if e.id == "djust.C047"]
+
+    def _make_server_state_view(self, name):
+        from djust import state
+        from djust.live_view import LiveView
+
+        def mount(self, request, **kwargs):
+            pass
+
+        return type(
+            name,
+            (LiveView,),
+            {
+                "exposure_policy": "explicit",
+                "__module__": "myapp.views",
+                "template_name": "t.html",
+                "login_required": False,
+                "mount": mount,
+                "record_id": state(None, persist="server", render=False),
+            },
+        )
+
+    def test_c047_fires_without_auth_middleware(self, settings):
+        """CANARY: a public, explicitly persisted view with no middleware
+        supplying request.user fires C047 as a Warning."""
+        from djust._exposure import ExposureContract
+        from djust.checks.configuration import _views_declaring_server_state
+        from djust.live_view import LiveView
+
+        cls = self._make_server_state_view("C4428ServerStateView")
+        try:
+            c047 = self._errors(
+                settings,
+                [
+                    "django.contrib.sessions.middleware.SessionMiddleware",
+                    "django.middleware.common.CommonMiddleware",
+                ],
+            )
+            assert len(c047) == 1, "C047 should fire: %r" % c047
+            assert c047[0].level == 30, "C047 should be a Warning, not an Error: %r" % c047[0]
+            assert "request.user" in c047[0].hint
+            assert (
+                "myapp.views.C4428ServerStateView"
+                in _views_declaring_server_state(LiveView, ExposureContract)
+            )
+        finally:
+            del cls
+            _force_gc()
+
+    def test_c047_quiet_with_standard_middleware_stack(self, settings):
+        """The standard stack (SessionMiddleware + AuthenticationMiddleware)
+        used by an anonymous request stays quiet."""
+        cls = self._make_server_state_view("C4428StandardStackView")
+        try:
+            c047 = self._errors(
+                settings,
+                [
+                    "django.contrib.sessions.middleware.SessionMiddleware",
+                    "django.contrib.auth.middleware.AuthenticationMiddleware",
+                ],
+            )
+            assert c047 == [], (
+                "C047 must stay quiet once AuthenticationMiddleware is present: %r" % c047
+            )
+        finally:
+            del cls
+            _force_gc()
+
+    def test_c047_quiet_without_explicit_persistence(self, settings, monkeypatch):
+        """A project that declares no persist="server" state has nothing for
+        C047 to protect, even with no authentication middleware at all."""
+        from djust.checks import configuration
+
+        monkeypatch.setattr(configuration, "_views_declaring_server_state", lambda *a, **k: [])
+
+        c047 = self._errors(settings, ["django.contrib.sessions.middleware.SessionMiddleware"])
+        assert c047 == [], (
+            'C047 must stay quiet when no view declares persist="server": %r' % c047
+        )
+
+    def test_c047_suppressed_via_djust_config(self, settings):
+        """DJUST_CONFIG['suppress_checks'] = ['C047'] silences the check."""
+        cls = self._make_server_state_view("C4428SuppressedView")
+        try:
+            settings.DJUST_CONFIG = {"suppress_checks": ["C047"]}
+            c047 = self._errors(
+                settings, ["django.contrib.sessions.middleware.SessionMiddleware"]
+            )
+            assert c047 == [], "C047 must honor suppress_checks=['C047']: %r" % c047
+        finally:
+            del cls
+            _force_gc()
+
+    def test_c047_known_false_positive_for_unconventionally_named_middleware(self, settings):
+        """Documents a known limitation: detection is by middleware *name*
+        (``*AuthenticationMiddleware``), not by proving it sets request.user,
+        so a correctly configured project using a differently-named custom
+        middleware still trips C047 -- which is why it is a suppressible
+        Warning rather than an Error."""
+        cls = self._make_server_state_view("C4428CustomNamedMiddlewareView")
+        try:
+            c047 = self._errors(
+                settings,
+                [
+                    "django.contrib.sessions.middleware.SessionMiddleware",
+                    "myapp.middleware.SetCurrentUser",
+                ],
+            )
+            assert len(c047) == 1, (
+                "known limitation: a custom middleware not named "
+                "*AuthenticationMiddleware still trips C047: %r" % c047
+            )
+        finally:
+            del cls
+            _force_gc()

@@ -863,6 +863,74 @@ def _check_server_state_session_engine(errors: list[CheckMessage]) -> None:
     )
 
 
+def _has_request_authentication_middleware(settings: Any) -> bool:
+    """True if MIDDLEWARE looks like it supplies ``request.user`` (#4428).
+
+    Matches ``django.contrib.auth.middleware.AuthenticationMiddleware`` and any
+    custom middleware named ``*AuthenticationMiddleware`` by convention. A
+    project whose stack sets ``request.user`` under a different name can
+    suppress ``djust.C047`` instead.
+    """
+    middleware = getattr(settings, "MIDDLEWARE", None) or []
+    return any("authenticationmiddleware" in str(mw).lower() for mw in middleware)
+
+
+def _check_missing_auth_middleware_for_explicit_persistence(errors: list[CheckMessage]) -> None:
+    """C047 — declared ``persist="server"`` state needs ``request.user`` (#4428).
+
+    The explicit-persistence principal is derived from ``request.user`` (see
+    ``_request_principal`` in ``_exposure_sessions.py``) for every request,
+    including an anonymous one on a public (``login_required = False``) view:
+    the anonymous-vs-authenticated principal still comes from
+    ``request.user.is_authenticated``. Without AuthenticationMiddleware (or an
+    equivalent) the runtime refuses every request of such a view with
+    ``ExposureError: Explicit persistence requires request authentication
+    middleware``; this reports the combination at startup instead.
+
+    Detection is by middleware *name* (``*AuthenticationMiddleware``), not by
+    proving the middleware sets ``request.user``, so a correctly configured
+    project whose own middleware supplies ``request.user`` under a different
+    name is a known false positive -- hence a Warning (suppressible), not an
+    Error that could block a working project's ``manage.py check``.
+    """
+    from django.conf import settings
+
+    if _is_check_suppressed("djust.C047"):
+        return
+    if _has_request_authentication_middleware(settings):
+        return
+    try:
+        from djust._exposure import ExposureContract
+        from djust.live_view import LiveView
+    except ImportError:
+        return  # LiveView not importable (Rust extension missing) — skip.
+    views = _views_declaring_server_state(LiveView, ExposureContract)
+    if not views:
+        return
+    shown = ", ".join(views[:5]) + (" and %d more" % (len(views) - 5) if len(views) > 5 else "")
+    errors.append(
+        DjustWarning(
+            "MIDDLEWARE has no request authentication middleware, but explicit "
+            'persist="server" state is declared by %s.' % shown,
+            hint=(
+                "Explicit persistence derives its principal (anonymous or signed-in) "
+                "from request.user on every request, even for a public view with "
+                "login_required = False. At runtime the request is refused with "
+                "ExposureError: Explicit persistence requires request authentication "
+                "middleware. A custom authentication stack that already sets "
+                "request.user under another name is a known false positive here; "
+                "suppress djust.C047 once you've confirmed request.user is set."
+            ),
+            id="djust.C047",
+            fix_hint=(
+                "Add `'django.contrib.auth.middleware.AuthenticationMiddleware'` to "
+                "MIDDLEWARE after SessionMiddleware, or suppress `djust.C047` if your "
+                "own middleware already sets request.user."
+            ),
+        )
+    )
+
+
 def _views_saving_state(LiveView: type) -> tuple[list[str], list[str]]:
     """Project LiveViews whose state is saved between requests, and those whose
     ``automatic_state`` is not ``True``, ``False`` or ``None`` (C034 / C035)."""
@@ -2134,6 +2202,9 @@ def check_configuration(app_configs: Any, **kwargs: Any) -> list[CheckMessage]:
 
     # C030 -- persist="server" state with a session engine that cannot hold it (#4092)
     _check_server_state_session_engine(errors)
+
+    # C047 -- persist="server" state with no middleware supplying request.user (#4428)
+    _check_missing_auth_middleware_for_explicit_persistence(errors)
 
     # C034 / C035 -- saved view state: an engine that cannot hold it, a switch
     # that is not a bool (#4128)
